@@ -29,6 +29,11 @@
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:left; padding:4px 6px; border-bottom:1px solid #e1e8e6; }
   .aviso { font-size:12px; color:#5c6b73; margin-top:6px; }
+  .faixa { display:none; padding:8px 14px; font-size:14px; color:#fff; }
+  .faixa.ruim { display:block; background:var(--vermelho); }
+  .faixa.ok { display:block; background:var(--verde); }
+  .tok { color:var(--verde); font-weight:bold; } .truim { color:var(--vermelho); font-weight:bold; }
+  code { font-size:12px; word-break:break-all; }
   .alerta { background:var(--vermelho); color:#fff; padding:6px 10px; border-radius:6px; font-weight:bold; display:none; margin-bottom:8px; }
 </style>
 </head>
@@ -40,6 +45,7 @@
     <span id="pillWifi" class="pill">Wi-Fi: -</span>
   </div>
 </header>
+<div id="faixaConexao" class="faixa"></div>
 <main>
   <section class="card">
     <h2>Nível de som</h2>
@@ -65,6 +71,8 @@
       <tr><td>Atuador (tela do OLED)</td><td id="sTela">-</td></tr>
       <tr><td>Flash usada</td><td id="sFlash">-</td></tr>
       <tr><td>Eventos gravados</td><td id="sEventos">-</td></tr>
+      <tr><td>Quedas do Wi-Fi</td><td id="sQuedas">-</td></tr>
+      <tr><td>Requisições atendidas</td><td id="sReq">-</td></tr>
     </table>
   </section>
 
@@ -106,6 +114,37 @@
       <a href="/historico.csv"><button class="sec">Baixar histórico (CSV)</button></a>
       <button class="sec" onclick="limpar()">Limpar dados</button>
     </div>
+  </section>
+
+  <section class="card">
+    <h2>Conexão</h2>
+    <div id="resumoConexao" class="aviso" style="margin:0 0 8px">-</div>
+    <b style="font-size:13px">Registro do ESP32 (gravado na flash)</b>
+    <table>
+      <thead><tr><th>Quando</th><th>O que aconteceu</th><th>Detalhe</th></tr></thead>
+      <tbody id="listaConexao"><tr><td colspan="3">Carregando...</td></tr></tbody>
+    </table>
+    <b style="font-size:13px;display:block;margin-top:10px">Visto por este aparelho</b>
+    <table><tbody id="listaLocal"></tbody></table>
+    <div style="margin-top:8px">
+      <a href="/conexao.csv"><button class="sec">Baixar registro (CSV)</button></a>
+      <button class="sec" onclick="limparLogs()">Limpar logs</button>
+    </div>
+    <div class="aviso">O ESP32 não consegue avisar a página enquanto está sem rede: quando a conexão volta, a queda aparece aqui com o motivo e o tempo fora.</div>
+  </section>
+
+  <section class="card">
+    <h2>Log de requisições</h2>
+    <div id="resumoLog" class="aviso" style="margin:0 0 6px">-</div>
+    <label style="margin:0 0 6px"><input type="checkbox" id="verAuto" onchange="atualizarLog()"> Mostrar também as consultas automáticas da página (/sensor, /status...)</label>
+    <table>
+      <thead><tr><th>Hora</th><th>Cliente</th><th>Requisição</th><th>Código</th><th>Tempo</th></tr></thead>
+      <tbody id="listaLog"><tr><td colspan="5">Carregando...</td></tr></tbody>
+    </table>
+    <div style="margin-top:8px">
+      <a href="/log.csv"><button class="sec">Baixar log (CSV)</button></a>
+    </div>
+    <div class="aviso">As últimas 60 requisições ficam na memória do ESP32 e são apagadas ao reiniciar.</div>
   </section>
 
   <section class="card largo">

@@ -3,16 +3,23 @@
 
 const $ = id => document.getElementById(id);
 let ultimoOk = 0;             // instante da última resposta do ESP32
+const inicioPagina = Date.now();
+const LIMITE_SEM_RESPOSTA = 4000;   // sem resposta por mais que isso = conexão perdida
 let serie = [];               // últimos valores de dB para o gráfico
 const MAX_SERIE = 120;
 let limiarAtual = 75;
 let mapa = null, camada = null;
 
 // ---------- comunicação ----------
-async function api(caminho) {
-  const r = await fetch(caminho, { cache: 'no-store' });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  return r.json();
+// Toda chamada tem tempo limite: se o ESP32 sumir, a página percebe em segundos em vez de ficar esperando.
+async function api(caminho, limiteMs = 3000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), limiteMs);
+  try {
+    const r = await fetch(caminho, { cache: 'no-store', signal: ctl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(t); }
 }
 
 // Envia um comando ao atuador e mostra a resposta
@@ -39,9 +46,23 @@ function corDb(db) {
   return '#d62828';
 }
 
+// Registros gravados antes de o relógio ser acertado têm epoch 0: mostra o tempo desde que o ESP32 ligou.
 function textoQuando(epoch, uptime) {
   if (epoch > 0) return new Date(epoch * 1000).toLocaleTimeString('pt-BR');
-  return 'há ' + uptime + ' s (uptime)';
+  return '+' + uptime + ' s após ligar';
+}
+
+function hora(ms) { return new Date(ms).toLocaleTimeString('pt-BR'); }
+
+function duracao(s) {
+  s = Math.round(s);
+  if (s < 60) return s + ' s';
+  if (s < 3600) return Math.floor(s / 60) + ' min ' + (s % 60) + ' s';
+  return Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min';
+}
+
+function esc(t) {
+  return String(t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function definirPilula(id, texto, ok) {
@@ -51,9 +72,12 @@ function definirPilula(id, texto, ok) {
 }
 
 // ---------- leitura do sensor (1 vez por segundo) ----------
+let lendoSensor = false;
 async function atualizarSensor() {
+  if (lendoSensor) return;            // não empilha pedidos se o ESP32 estiver lento
+  lendoSensor = true;
   try {
-    const s = await api('/sensor');
+    const s = await api('/sensor', 2000);
     ultimoOk = Date.now();
     $('db').textContent = s.db.toFixed(0);
     $('leq').textContent = s.leq.toFixed(1);
@@ -67,11 +91,69 @@ async function atualizarSensor() {
     serie.push(s.db);
     if (serie.length > MAX_SERIE) serie.shift();
     desenharGrafico();
-  } catch (e) { /* a pílula de conexão trata a falha */ }
-  // Indicador de conexão com o ESP32: respondeu nos últimos 4 s?
-  const vivo = Date.now() - ultimoOk < 4000;
+  } catch (e) { /* verificarContato() trata a falha */ }
+  lendoSensor = false;
+}
+
+// ---------- detecção de queda (a cada 1 s) ----------
+// Se o ESP32 parar de responder por mais de 4 s, a página avisa e anota a queda;
+// quando ele volta, anota quanto tempo ficou fora e busca o registro de conexão do ESP32.
+let contatoOk = null, perdeuEm = 0, faixaVoltouAte = 0;
+
+function verificarContato() {
+  const ref = ultimoOk || inicioPagina;
+  const vivo = Date.now() - ref < LIMITE_SEM_RESPOSTA;
+  const faixa = $('faixaConexao');
+
+  if (!vivo && contatoOk !== false) {                     // acabou de cair
+    contatoOk = false;
+    perdeuEm = ref;
+    anotarLocal('caiu', ultimoOk ? 'Parou de responder (última resposta às ' + hora(ultimoOk) + ')'
+                                 : 'Não respondeu desde que a página abriu');
+  } else if (vivo && ultimoOk && contatoOk === false) {    // acabou de voltar
+    contatoOk = true;
+    const fora = (ultimoOk - perdeuEm) / 1000;
+    anotarLocal('voltou', 'Voltou a responder após ' + duracao(fora));
+    faixaVoltouAte = Date.now() + 8000;
+    faixa.className = 'faixa ok';
+    faixa.textContent = 'Conexão com o ESP32 voltou após ' + duracao(fora) + '.';
+    atualizarStatus(); atualizarConexao(); atualizarLog();
+  } else if (vivo && ultimoOk && contatoOk === null) {
+    contatoOk = true;
+  }
+
+  if (contatoOk === false) {
+    faixa.className = 'faixa ruim';
+    faixa.innerHTML = '<b>Sem resposta do ESP32 há ' + duracao((Date.now() - perdeuEm) / 1000) +
+      '</b> (desde ' + hora(perdeuEm) + '). Os valores na tela estão parados. ' +
+      'Se o hotspot caiu, conecte este aparelho na rede <b>MapaRuido</b> e abra <b>192.168.4.1</b>.';
+  } else if (Date.now() > faixaVoltouAte) {
+    faixa.className = 'faixa';
+  }
   definirPilula('pillEsp', vivo ? 'ESP32: conectado' : 'ESP32: sem resposta', vivo);
 }
+
+// Registro de conexão visto por ESTE navegador (fica guardado no aparelho, mesmo se recarregar a página).
+let registroLocal = [];
+try { registroLocal = JSON.parse(localStorage.getItem('mapaRuidoConexao') || '[]'); } catch (e) {}
+
+function anotarLocal(tipo, texto) {
+  registroLocal.push({ t: Date.now(), tipo, texto });
+  if (registroLocal.length > 30) registroLocal.shift();
+  try { localStorage.setItem('mapaRuidoConexao', JSON.stringify(registroLocal)); } catch (e) {}
+  mostrarRegistroLocal();
+}
+
+function mostrarRegistroLocal() {
+  const el = $('listaLocal');
+  if (registroLocal.length === 0) { el.innerHTML = '<tr><td colspan="2">Nenhuma queda vista por este aparelho.</td></tr>'; return; }
+  el.innerHTML = registroLocal.slice(-8).reverse().map(r =>
+    '<tr><td>' + new Date(r.t).toLocaleString('pt-BR') + '</td><td class="' + (r.tipo === 'voltou' ? 'tok' : 'truim') + '">' +
+    esc(r.texto) + '</td></tr>').join('');
+}
+
+window.addEventListener('offline', () => anotarLocal('caiu', 'Este aparelho ficou sem rede'));
+window.addEventListener('online', () => anotarLocal('voltou', 'Este aparelho voltou a ter rede'));
 
 function desenharGrafico() {
   const c = $('grafico'), g = c.getContext('2d');
@@ -111,6 +193,9 @@ async function atualizarStatus() {
     $('sHora').textContent = s.hora_ok ? new Date(s.epoch * 1000).toLocaleString('pt-BR') : 'não acertada';
     $('sFlash').textContent = (s.flash_usada / 1024).toFixed(0) + ' de ' + (s.flash_total / 1024).toFixed(0) + ' KB';
     $('sEventos').textContent = s.eventos;
+    $('sQuedas').textContent = s.quedas === 0 ? 'nenhuma' :
+      s.quedas + ' (' + duracao(s.fora_total_s) + ' fora; última: ' + s.motivo + ')';
+    $('sReq').textContent = s.requisicoes + (s.req_erros ? ' (' + s.req_erros + ' com erro)' : '');
     mostrarAtuador(s);
     // Sem NTP (hotspot sem internet) o navegador acerta o relógio do ESP32
     if (!s.hora_ok) api('/hora?t=' + Math.floor(Date.now() / 1000)).catch(() => {});
@@ -136,6 +221,64 @@ async function atualizarEventos() {
   } catch (e) {}
 }
 
+// ---------- registro de conexão do ESP32 (a cada 5 s) ----------
+const NOMES_EVENTO = {
+  boot: 'ESP32 ligou', conectou: 'Conectou ao hotspot', caiu: 'Wi-Fi caiu', voltou: 'Wi-Fi voltou',
+  ap_ligado: 'Rede própria ligada', ap_entrou: 'Aparelho entrou na rede própria', ap_saiu: 'Aparelho saiu da rede própria'
+};
+
+async function atualizarConexao() {
+  try {
+    const r = await api('/conexao');
+    $('resumoConexao').textContent = r.quedas === 0
+      ? 'Nenhuma queda do Wi-Fi desde que o ESP32 ligou (há ' + duracao(r.uptime_s) + ').'
+      : r.quedas + ' queda(s) do Wi-Fi desde que o ESP32 ligou, ' + duracao(r.fora_total_s) + ' fora no total.';
+    const corpo = $('listaConexao');
+    if (r.linhas.length === 0) { corpo.innerHTML = '<tr><td colspan="3">Sem registros.</td></tr>'; return; }
+    // campos: epoch,uptime_s,evento,detalhe
+    corpo.innerHTML = r.linhas.slice(-12).reverse().map(l => {
+      const c = l.split(',');
+      const ev = c[2], det = c.slice(3).join(',');
+      const cls = ev === 'caiu' ? 'truim' : (ev === 'voltou' || ev === 'conectou' ? 'tok' : '');
+      return '<tr><td>' + textoQuando(+c[0], c[1]) + '</td><td class="' + cls + '">' + esc(NOMES_EVENTO[ev] || ev) +
+             '</td><td>' + esc(det) + '</td></tr>';
+    }).join('');
+  } catch (e) {}
+}
+
+async function limparLogs() {
+  if (!confirm('Apagar o log de requisições e o registro de conexão (ESP32 e este aparelho)?')) return;
+  registroLocal = [];
+  try { localStorage.removeItem('mapaRuidoConexao'); } catch (e) {}
+  mostrarRegistroLocal();
+  await cmd('limparlog=1');
+  atualizarConexao(); atualizarLog();
+}
+
+// ---------- log de requisições (a cada 5 s) ----------
+const AUTOMATICAS = ['/sensor', '/status', '/eventos', '/historico', '/log', '/conexao', '/hora'];
+
+async function atualizarLog() {
+  try {
+    const r = await api('/log');
+    const todas = $('verAuto').checked;
+    const itens = r.itens.filter(i => todas || !AUTOMATICAS.includes(i.rota.split('?')[0]));
+    $('resumoLog').textContent = r.total + ' requisições atendidas desde que o ESP32 ligou' +
+      (r.erros ? ', ' + r.erros + ' com erro.' : ', nenhuma com erro.');
+    const corpo = $('listaLog');
+    if (itens.length === 0) {
+      corpo.innerHTML = '<tr><td colspan="5">Nenhuma requisição além das consultas automáticas da página. ' +
+                        'Marque a opção acima para ver todas.</td></tr>';
+      return;
+    }
+    corpo.innerHTML = itens.slice(-25).reverse().map(i =>
+      '<tr><td>' + (i.epoch ? new Date(i.epoch * 1000).toLocaleTimeString('pt-BR') : '+' + i.up + ' s') + '</td>' +
+      '<td>' + esc(i.ip) + '</td><td><code>' + esc(i.metodo + ' ' + i.rota) + '</code></td>' +
+      '<td class="' + (i.codigo >= 400 ? 'truim' : 'tok') + '">' + i.codigo + '</td><td>' + i.ms + ' ms</td></tr>'
+    ).join('');
+  } catch (e) {}
+}
+
 // ---------- mapa (OpenStreetMap, a cada 10 s) ----------
 function iniciarMapa() {
   if (typeof L === 'undefined') {
@@ -154,7 +297,7 @@ let primeiroCentro = true;
 async function atualizarMapa() {
   if (!mapa) return;
   try {
-    const r = await api('/historico');
+    const r = await api('/historico', 6000);
     camada.clearLayers();
     // campos: epoch,uptime_s,lat,lon,leq_db,max_db
     const pts = r.linhas.map(dividir);
@@ -188,8 +331,12 @@ function carregarLeaflet() {
   setTimeout(() => { if (!mapa && typeof L === 'undefined') iniciarMapa(); }, 8000);
 }
 carregarLeaflet();
-atualizarStatus(); atualizarSensor(); atualizarEventos();
+mostrarRegistroLocal();
+atualizarStatus(); atualizarSensor(); atualizarEventos(); atualizarConexao(); atualizarLog();
 setInterval(atualizarSensor, 1000);
+setInterval(verificarContato, 1000);
 setInterval(atualizarStatus, 5000);
 setInterval(atualizarEventos, 5000);
+setInterval(atualizarConexao, 5000);
+setInterval(atualizarLog, 5000);
 setInterval(atualizarMapa, 10000);

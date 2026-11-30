@@ -10,17 +10,23 @@
  *   - Rede:    Wi-Fi no hotspot do celular (reconecta sozinho) + rede própria (AP) de reserva
  *   - Servidor HTTP na porta 80 (rotas abaixo) que também entrega a página do mapa
  *   - Memória: histórico e eventos gravados na flash (LittleFS), em CSV
+ *   - Diagnóstico: log das últimas requisições HTTP (RAM) e registro de quedas
+ *              e retornos do Wi-Fi, com o motivo da queda (flash)
  *
  * Rotas HTTP:
  *   GET /                    página do mapa (cliente)
  *   GET /status              estado do sistema (JSON)
  *   GET /sensor              leitura atual do som (JSON)
  *   GET /atuador?...         comandos: tela=0|1|2|prox, limiar=NN, zerar=1,
- *                            calibrar=NN, lat=..&lon=.., limpar=1
+ *                            calibrar=NN, lat=..&lon=.., limpar=1, limparlog=1
  *   GET /historico           últimas medições gravadas na flash (JSON)
  *   GET /historico.csv       arquivo CSV completo para download
  *   GET /eventos             últimos eventos de som alto (JSON)
  *   GET /hora?t=EPOCH        acerta o relógio (usado pela página se não houver NTP)
+ *   GET /log[?n=NN]          últimas requisições atendidas: cliente, rota, código, tempo (JSON)
+ *   GET /log.csv             o mesmo log em CSV
+ *   GET /conexao             quedas e retornos do Wi-Fi com o motivo (JSON)
+ *   GET /conexao.csv         registro de conexão completo em CSV
  *
  * Bibliotecas (Gerenciador de Bibliotecas do Arduino IDE):
  *   Adafruit SSD1306 e Adafruit GFX Library
@@ -39,6 +45,7 @@
 #include <sys/time.h>
 #include <math.h>
 #include <vector>
+#include <esp_system.h>   // esp_reset_reason(): por que o ESP32 reiniciou
 #include "pagina.h"   // página HTML (gerada por tools/gerar_pagina.py a partir de src/client)
 
 // ===================== CONFIGURAÇÃO (edite aqui) =====================
@@ -65,6 +72,12 @@ const char* ARQ_EVT     = "/eventos2.csv";
 const char* ARQ_EVT_OLD = "/eventos2_old.csv";
 const char* CAB_HIST = "epoch,uptime_s,lat,lon,leq_db,max_db";
 const char* CAB_EVT  = "epoch,uptime_s,lat,lon,db";
+const char* ARQ_CON     = "/conexao.csv";
+const char* ARQ_CON_OLD = "/conexao_old.csv";
+const char* CAB_CON  = "epoch,uptime_s,evento,detalhe";
+
+const uint8_t MAX_LOG_REQ = 60;     // requisições guardadas na RAM (as mais antigas saem)
+const bool SERIAL_LEITURAS = false; // true = imprime no Serial também as consultas automáticas da página
 
 // ===================== OBJETOS =====================
 WebServer server(80);
@@ -97,6 +110,30 @@ unsigned long ultimaConexao = 0, ultimoCheckWifi = 0;
 // Eventos recentes em RAM (os dados completos ficam na flash)
 unsigned long ultimoEvento = 0;
 uint32_t totalEventos = 0;
+
+// Monitor de conexão. A função de evento do Wi-Fi roda em outra tarefa do ESP32,
+// então ela só marca estas variáveis; o loop() grava o registro na flash.
+volatile bool evConectou = false, evCaiu = false, staOnline = false;
+volatile uint8_t motivoQueda = 0;          // motivo da última queda (código do Wi-Fi)
+volatile uint8_t motivoTentativa = 0;      // motivo da última tentativa que falhou
+volatile uint16_t apEntradas = 0, apSaidas = 0;
+uint32_t quedas = 0;                       // quedas desde que ligou
+unsigned long foraDesde = 0;               // millis() da queda atual (0 = sem queda em andamento)
+unsigned long tempoForaTotalMs = 0;        // soma das quedas já encerradas
+uint32_t ultimaQuedaEpoch = 0, ultimaQuedaUp = 0;
+
+// Log de requisições HTTP (buffer circular na RAM)
+struct Requisicao {
+  uint32_t epoch, up;
+  uint16_t ms, codigo;
+  char metodo[6];
+  char ip[16];
+  char uri[48];
+};
+Requisicao logReq[MAX_LOG_REQ];
+uint8_t logIni = 0, logN = 0;
+uint32_t reqTotal = 0, reqErros = 0;
+int codigoHttp = 200;                      // código da resposta em andamento (os handlers ajustam)
 
 // ===================== UTILIDADES =====================
 bool conectado() { return WiFi.status() == WL_CONNECTED; }
@@ -222,6 +259,110 @@ void gravarHistorico() {
   somaEnergiaHist = 0; nHist = 0; maxHist = 0;
 }
 
+// ===================== MONITOR DE CONEXÃO =====================
+// Tradução dos códigos de desconexão do Wi-Fi do ESP32 (os mais comuns com hotspot de celular).
+const char* textoMotivo(uint8_t r) {
+  switch (r) {
+    case 2:   return "autenticacao expirou";
+    case 3:   return "hotspot encerrou a conexao";
+    case 4:   return "sem atividade (inatividade)";
+    case 8:   return "o proprio ESP32 desconectou";
+    case 15:  return "handshake falhou (senha?)";
+    case 200: return "sinal perdido";
+    case 201: return "hotspot nao encontrado";
+    case 202: return "senha recusada";
+    case 203: return "associacao recusada";
+    case 204: return "handshake expirou (senha?)";
+    case 205: return "conexao falhou";
+    default:  return "outro motivo";
+  }
+}
+
+const char* textoReset() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "ligado na energia";
+    case ESP_RST_SW:       return "reinicio por software";
+    case ESP_RST_PANIC:    return "travou (erro no programa)";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "travou (watchdog)";
+    case ESP_RST_BROWNOUT: return "queda de tensao (alimentacao fraca)";
+    case ESP_RST_EXT:      return "botao EN/reset";
+    default:               return "outro";
+  }
+}
+
+// Grava uma linha no registro de conexão (flash) e mostra no Monitor Serial.
+void registrarConexao(const char* evento, String detalhe) {
+  detalhe.replace(",", ";");                         // a vírgula separa as colunas do CSV
+  anexarLinha(ARQ_CON, ARQ_CON_OLD, CAB_CON,
+              String((unsigned long)agora()) + "," + String(millis() / 1000) + "," + evento + "," + detalhe);
+  Serial.print("[CONEXAO] "); Serial.print(evento); Serial.print(" - "); Serial.println(detalhe);
+}
+
+unsigned long segundosFora() {                       // há quanto tempo está sem o hotspot
+  if (conectado()) return 0;
+  return (foraDesde ? millis() - foraDesde : millis()) / 1000;
+}
+
+unsigned long foraTotalSegundos() {
+  return (tempoForaTotalMs + (foraDesde ? millis() - foraDesde : 0)) / 1000;
+}
+
+// Chamada pelo próprio ESP32 (em outra tarefa) a cada mudança do Wi-Fi. Só marca o que aconteceu.
+void aoEventoWifi(WiFiEvent_t ev, WiFiEventInfo_t info) {
+  switch (ev) {
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      staOnline = true; evConectou = true;
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      motivoTentativa = info.wifi_sta_disconnected.reason;
+      if (staOnline) {                               // estava conectado: isto é uma QUEDA
+        staOnline = false;
+        motivoQueda = motivoTentativa;
+        evCaiu = true;
+      }
+      break;
+    case ARDUINO_EVENT_WIFI_AP_STACONNECTED:    apEntradas++; break;
+    case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED: apSaidas++;   break;
+    default: break;
+  }
+}
+
+// Chamada no loop: transforma as marcações em registros na flash.
+void processarConexao() {
+  if (evCaiu) {
+    evCaiu = false;
+    quedas++;
+    foraDesde = millis();
+    if (foraDesde == 0) foraDesde = 1;
+    ultimaQuedaEpoch = agora();
+    ultimaQuedaUp = millis() / 1000;
+    registrarConexao("caiu", String("motivo ") + motivoQueda + ": " + textoMotivo(motivoQueda));
+  }
+  if (evConectou) {
+    evConectou = false;
+    String det = "IP " + WiFi.localIP().toString() + " sinal " + String(WiFi.RSSI()) + " dBm";
+    if (foraDesde) {
+      unsigned long fora = millis() - foraDesde;
+      tempoForaTotalMs += fora;
+      foraDesde = 0;
+      registrarConexao("voltou", det + " apos " + String(fora / 1000) + " s fora");
+    } else {
+      registrarConexao("conectou", det);
+    }
+  }
+  static uint16_t entradasVistas = 0, saidasVistas = 0;
+  if (entradasVistas != apEntradas) {
+    entradasVistas = apEntradas;
+    registrarConexao("ap_entrou", String(WiFi.softAPgetStationNum()) + " aparelho(s) na rede propria");
+  }
+  if (saidasVistas != apSaidas) {
+    saidasVistas = apSaidas;
+    registrarConexao("ap_saiu", String(WiFi.softAPgetStationNum()) + " aparelho(s) na rede propria");
+  }
+}
+
 // ===================== WI-FI =====================
 void iniciarNtp() {
   configTime(-3 * 3600, 0, "pool.ntp.org", "time.google.com");   // Brasília (UTC-3)
@@ -234,6 +375,8 @@ void iniciarAP() {
   apAtivo = true;
   Serial.print("AP ativo: "); Serial.print(AP_SSID);
   Serial.print("  IP: "); Serial.println(WiFi.softAPIP());
+  registrarConexao("ap_ligado", String(AP_SSID) + " em " + WiFi.softAPIP().toString() +
+                   " (hotspot: " + textoMotivo(motivoTentativa) + ")");
 }
 
 void iniciarWifi() {
@@ -291,8 +434,7 @@ void desenharOLED(bool conectando) {
     display.setCursor(0, 13); display.print("IP: "); display.print(ipAtual());
     display.setCursor(0, 24);
     if (conectado()) { display.print("Sinal: "); display.print(WiFi.RSSI()); display.print(" dBm"); }
-    else if (apAtivo) { display.print("Rede: "); display.print(AP_SSID); }
-    else display.print("Sem rede");
+    else { display.print("Fora ha "); display.print(segundosFora()); display.print(" s"); if (apAtivo) display.print(" +AP"); }
     display.setCursor(0, 35);
     if (horaOk()) {
       struct tm t; getLocalTime(&t, 0);
@@ -300,7 +442,8 @@ void desenharOLED(bool conectando) {
       display.print(b);
     } else display.print("Hora: nao acertada");
     display.setCursor(0, 46);
-    display.print("Eventos: "); display.print(totalEventos);
+    display.print("Eventos "); display.print(totalEventos);
+    display.print("  Quedas "); display.print(quedas);
     display.setCursor(0, 56);
     display.print("Flash: "); display.print(LittleFS.usedBytes() / 1024); display.print(" KB");
   } else if (tela == 1) {                            // ---- NÍVEL DE SOM ----
@@ -337,6 +480,62 @@ void enviarJson(const String& corpo) {
 
 String jsonBool(bool b) { return b ? "true" : "false"; }
 
+String jsonEsc(const char* t) {                       // texto seguro dentro de aspas no JSON
+  String o;
+  for (; *t; t++) {
+    if (*t == '"' || *t == '\\') { o += '\\'; o += *t; }
+    else if ((uint8_t)*t < 0x20) o += ' ';
+    else o += *t;
+  }
+  return o;
+}
+
+// ---------- log de requisições ----------
+// Rotas que a página consulta sozinha a cada poucos segundos.
+bool rotaAutomatica(const String& u) {
+  return u == "/sensor" || u == "/status" || u == "/eventos" || u == "/historico" ||
+         u == "/log" || u == "/conexao" || u == "/hora";
+}
+
+void registrarRequisicao(const String& ip, unsigned long us) {
+  reqTotal++;
+  if (codigoHttp >= 400) reqErros++;
+  uint8_t pos = (logIni + logN) % MAX_LOG_REQ;
+  if (logN < MAX_LOG_REQ) logN++; else logIni = (logIni + 1) % MAX_LOG_REQ;   // sobrescreve a mais antiga
+
+  Requisicao& r = logReq[pos];
+  r.epoch = agora();
+  r.up = millis() / 1000;
+  r.ms = (uint16_t)min(us / 1000UL, 65535UL);
+  r.codigo = codigoHttp;
+  HTTPMethod m = server.method();
+  strlcpy(r.metodo, m == HTTP_GET ? "GET" : (m == HTTP_POST ? "POST" : "OUTRO"), sizeof(r.metodo));
+  strlcpy(r.ip, ip.c_str(), sizeof(r.ip));
+  String u = server.uri();
+  for (int i = 0; i < server.args(); i++) {           // inclui os parâmetros (ex.: /atuador?tela=1)
+    u += (i == 0 ? "?" : "&");
+    u += server.argName(i) + "=" + server.arg(i);
+  }
+  strlcpy(r.uri, u.c_str(), sizeof(r.uri));
+
+  if (SERIAL_LEITURAS || !rotaAutomatica(server.uri())) {
+    Serial.printf("[REQ] %s %s %s -> %d (%u ms)\n", r.ip, r.metodo, r.uri, (int)r.codigo, (unsigned)r.ms);
+  }
+}
+
+// Envolve cada rota: mede o tempo de resposta e registra no log.
+void atender(WebServer::THandlerFunction fn) {
+  codigoHttp = 200;
+  String ip = server.client().remoteIP().toString();   // lido antes de responder (depois a conexão fecha)
+  unsigned long t0 = micros();
+  fn();
+  registrarRequisicao(ip, micros() - t0);
+}
+
+void rota(const char* caminho, WebServer::THandlerFunction fn) {
+  server.on(caminho, HTTP_GET, [fn]() { atender(fn); });
+}
+
 String estadoAtuadorJson() {
   return String("{\"tela\":") + tela + ",\"limiar\":" + String(limiar, 1) +
          ",\"alerta\":" + jsonBool(millis() < alertaAte) +
@@ -368,6 +567,13 @@ void hStatus() {
              ",\"calibrado\":" + jsonBool(calibrado) +
              ",\"lat\":" + String(latFixa, 6) + ",\"lon\":" + String(lonFixa, 6) +
              ",\"eventos\":" + totalEventos +
+             ",\"quedas\":" + quedas +
+             ",\"fora_s\":" + segundosFora() +
+             ",\"fora_total_s\":" + foraTotalSegundos() +
+             ",\"ultima_queda\":" + ultimaQuedaEpoch + ",\"ultima_queda_up\":" + ultimaQuedaUp +
+             ",\"motivo\":\"" + (quedas ? textoMotivo(motivoQueda) : "") + "\"" +
+             ",\"clientes_ap\":" + (apAtivo ? WiFi.softAPgetStationNum() : 0) +
+             ",\"requisicoes\":" + reqTotal + ",\"req_erros\":" + reqErros +
              ",\"flash_usada\":" + LittleFS.usedBytes() + ",\"flash_total\":" + LittleFS.totalBytes() +
              ",\"heap\":" + ESP.getFreeHeap() + "}";
   enviarJson(s);
@@ -415,6 +621,12 @@ void hAtuador() {
     LittleFS.remove(ARQ_EVT);  LittleFS.remove(ARQ_EVT_OLD);
     totalEventos = 0;
   }
+  if (server.hasArg("limparlog")) {                   // zera o log de requisições e o de conexão
+    logIni = 0; logN = 0; reqTotal = 0; reqErros = 0;
+    LittleFS.remove(ARQ_CON); LittleFS.remove(ARQ_CON_OLD);
+    quedas = 0; tempoForaTotalMs = 0; ultimaQuedaEpoch = 0; ultimaQuedaUp = 0;
+    if (foraDesde) foraDesde = millis();
+  }
   desenharOLED(false);                                // reflete o comando na hora
   enviarJson(estadoAtuadorJson());
 }
@@ -435,13 +647,62 @@ void enviarArquivo(const char* arq, bool pularCabecalho) {
   f.close();
 }
 
-void hHistoricoCsv() {
-  server.sendHeader("Content-Disposition", "attachment; filename=historico_ruido.csv");
+void enviarCsv(const char* nome, const char* cab, const char* arq, const char* arqOld) {
+  server.sendHeader("Content-Disposition", String("attachment; filename=") + nome);
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/csv", "");
-  server.sendContent(String(CAB_HIST) + "\n");
-  if (LittleFS.exists(ARQ_HIST_OLD)) enviarArquivo(ARQ_HIST_OLD, true);
-  if (LittleFS.exists(ARQ_HIST)) enviarArquivo(ARQ_HIST, true);
+  server.sendContent(String(cab) + "\n");
+  if (LittleFS.exists(arqOld)) enviarArquivo(arqOld, true);
+  if (LittleFS.exists(arq)) enviarArquivo(arq, true);
+  server.sendContent("");
+}
+
+void hHistoricoCsv() { enviarCsv("historico_ruido.csv", CAB_HIST, ARQ_HIST, ARQ_HIST_OLD); }
+void hConexaoCsv()   { enviarCsv("conexao_esp32.csv", CAB_CON, ARQ_CON, ARQ_CON_OLD); }
+
+// Quedas e retornos do Wi-Fi: resumo + últimas linhas do registro gravado na flash.
+void hConexao() {
+  String linhas = ultimasLinhasJson(ARQ_CON, 40);    // "{"linhas":[...]}"
+  String s = String("{\"conectado\":") + jsonBool(conectado()) +
+             ",\"ap\":" + jsonBool(apAtivo) +
+             ",\"quedas\":" + quedas +
+             ",\"fora_s\":" + segundosFora() +
+             ",\"fora_total_s\":" + foraTotalSegundos() +
+             ",\"uptime_s\":" + (millis() / 1000) + "," + linhas.substring(1);
+  enviarJson(s);
+}
+
+// Últimas requisições atendidas (a mais nova por último).
+void hLog() {
+  int n = MAX_LOG_REQ;
+  if (server.hasArg("n")) n = constrain(server.arg("n").toInt(), 1, (int)MAX_LOG_REQ);
+  int de = logN > n ? logN - n : 0;
+  String s;
+  s.reserve((logN - de) * 110 + 120);
+  s = String("{\"total\":") + reqTotal + ",\"erros\":" + reqErros + ",\"uptime_s\":" + (millis() / 1000) +
+      ",\"itens\":[";
+  for (int i = de; i < logN; i++) {
+    const Requisicao& r = logReq[(logIni + i) % MAX_LOG_REQ];
+    if (i > de) s += ",";
+    s += String("{\"epoch\":") + r.epoch + ",\"up\":" + r.up + ",\"ip\":\"" + r.ip +
+         "\",\"metodo\":\"" + r.metodo + "\",\"rota\":\"" + jsonEsc(r.uri) +
+         "\",\"codigo\":" + r.codigo + ",\"ms\":" + r.ms + "}";
+  }
+  s += "]}";
+  enviarJson(s);
+}
+
+void hLogCsv() {
+  server.sendHeader("Content-Disposition", "attachment; filename=log_requisicoes.csv");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/csv", "");
+  server.sendContent("epoch,uptime_s,cliente,metodo,rota,codigo,ms\n");
+  for (int i = 0; i < logN; i++) {
+    const Requisicao& r = logReq[(logIni + i) % MAX_LOG_REQ];
+    String rotaCsv = r.uri; rotaCsv.replace("\"", "\"\"");
+    server.sendContent(String(r.epoch) + "," + r.up + "," + r.ip + "," + r.metodo + ",\"" + rotaCsv +
+                       "\"," + r.codigo + "," + r.ms + "\n");
+  }
   server.sendContent("");
 }
 
@@ -454,7 +715,10 @@ void hHora() {
   enviarJson(String("{\"hora_ok\":") + jsonBool(horaOk()) + "}");
 }
 
-void hNaoEncontrado() { server.send(404, "application/json", "{\"erro\":\"rota inexistente\"}"); }
+void hNaoEncontrado() {
+  codigoHttp = 404;
+  server.send(404, "application/json", "{\"erro\":\"rota inexistente\"}");
+}
 
 // ===================== SETUP / LOOP =====================
 void setup() {
@@ -474,6 +738,8 @@ void setup() {
   LittleFS.remove("/hist.csv"); LittleFS.remove("/hist_old.csv");            // arquivos de versões anteriores
   LittleFS.remove("/eventos.csv"); LittleFS.remove("/eventos_old.csv");
 
+  registrarConexao("boot", textoReset());            // por que o ESP32 (re)iniciou
+
   prefs.begin("mapa", false);
   limiar    = prefs.getFloat("limiar", limiar);
   calOffset = prefs.getFloat("off", calOffset);
@@ -482,19 +748,25 @@ void setup() {
   lonFixa   = prefs.getDouble("lon", lonFixa);
   setenv("TZ", "<-03>3", 1); tzset();
 
+  WiFi.onEvent(aoEventoWifi);                         // avisa quedas e retornos do Wi-Fi
   iniciarWifi();
   if (MDNS.begin("mapa-ruido")) Serial.println("Tambem em http://mapa-ruido.local");
 
-  server.on("/", HTTP_GET, hRaiz);
-  server.on("/local", HTTP_GET, hLocal);
-  server.on("/status", HTTP_GET, hStatus);
-  server.on("/sensor", HTTP_GET, hSensor);
-  server.on("/atuador", HTTP_GET, hAtuador);
-  server.on("/historico", HTTP_GET, hHistorico);
-  server.on("/historico.csv", HTTP_GET, hHistoricoCsv);
-  server.on("/eventos", HTTP_GET, hEventos);
-  server.on("/hora", HTTP_GET, hHora);
-  server.onNotFound(hNaoEncontrado);
+  // rota() registra a rota e também a anota no log de requisições
+  rota("/", hRaiz);
+  rota("/local", hLocal);
+  rota("/status", hStatus);
+  rota("/sensor", hSensor);
+  rota("/atuador", hAtuador);
+  rota("/historico", hHistorico);
+  rota("/historico.csv", hHistoricoCsv);
+  rota("/eventos", hEventos);
+  rota("/hora", hHora);
+  rota("/log", hLog);
+  rota("/log.csv", hLogCsv);
+  rota("/conexao", hConexao);
+  rota("/conexao.csv", hConexaoCsv);
+  server.onNotFound([]() { atender(hNaoEncontrado); });
   server.begin();
 
   Serial.print("Abra no navegador: http://"); Serial.println(ipAtual());
@@ -510,4 +782,5 @@ void loop() {
   if (t - tHist >= PERIODO_HIST_MS)      { tHist = t;   gravarHistorico(); }
   if (t - tOled >= PERIODO_OLED_MS)      { tOled = t;   desenharOLED(false); }
   verificarWifi();
+  processarConexao();                                       // registra quedas/retornos na flash
 }

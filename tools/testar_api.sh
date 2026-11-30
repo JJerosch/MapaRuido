@@ -14,3 +14,6 @@ t /historico
 t /eventos
 echo; echo "== /historico.csv (primeiras linhas)"; curl -s --max-time 10 "$B/historico.csv" | head -5
 echo; echo "== rota inexistente (deve dar 404)"; curl -s -o /dev/null -w "%{http_code}\n" "$B/xyz"
+t "/log?n=10"                # últimas requisições atendidas (deve listar as chamadas acima)
+t /conexao                   # quedas e retornos do Wi-Fi registrados na flash
+echo; echo "== /conexao.csv"; curl -s --max-time 10 "$B/conexao.csv" | tail -5
