@@ -12,11 +12,11 @@ O ruído urbano afeta a saúde e a qualidade de vida, mas poucas pessoas têm da
 
 |Nome completo|RA|Responsabilidade principal|
 |-|-|-|
-|*preencher*|*preencher*|*preencher*|
-|*preencher*|*preencher*|*preencher*|
-|*preencher*|*preencher*|*preencher*|
-|*preencher*|*preencher*|*preencher*|
-|*preencher*|*preencher*|*preencher*|
+|*Guilherme Conde e Diego Craveiro*|*Compra dos Componentes, montagem e hardware*|*Protoboard, ligações do OLED e do MAX4466, testes com multímetro, calibração do microfone*|
+|*João Jerosch*|*Firmware do ESP32*|*Medição do som (RMS, dB, Leq), gravação na flash, Wi-Fi e reconexão, tela do OLED*|
+|*João Jerosch*|*Servidor e protocolos*|*Rotas HTTP, formato da API em JSON, comandos do atuador, testes com cURL*|
+|*João Jerosch*|*Interface cliente*|*Painel web, mapa com OpenStreetMap, página "Definir localização"*|
+|*Guilherme Falcão e Gustavo Juk*|*Documentação e qualidade*|*Repositório GitHub, README, commits, testes de falha e de estresse e relatório*|
 
 ## Arquitetura da solução
 
@@ -78,25 +78,25 @@ Base: `http://IP-DO-ESP32` (o IP aparece no OLED e no Monitor Serial). Também f
 |`GET /`|Página do painel (cliente)|HTML|
 |`GET /local`|Página "Definir localização" (mapa clicável)|HTML|
 |`GET /sensor`|Leitura atual do microfone|`{"db":52.3,"leq":50.8,"pico":71.2,"limiar":75.0,"alerta":false,"calibrado":true,"epoch":1764470000}`|
-|`GET /status`|Estado do sistema|`{"conectado":true,"ap":false,"ip":"172.20.10.5","rssi":-44,"uptime\\\_s":320,"hora\\\_ok":true,"epoch":1764470000,"tela":0,"limiar":75.0,"alerta":false,"calibrado":true,"lat":-25.451569,"lon":-49.252747,"eventos":3,"flash\\\_usada":12288,"flash\\\_total":1507328,"heap":210000}`|
+|`GET /status`|Estado do sistema|`{"conectado":true,"ap":false,"ip":"172.20.10.5","rssi":-44,"uptime\\\\\\\\\\\\\\\_s":320,"hora\\\\\\\\\\\\\\\_ok":true,"epoch":1764470000,"tela":0,"limiar":75.0,"alerta":false,"calibrado":true,"lat":-25.451569,"lon":-49.252747,"eventos":3,"flash\\\\\\\\\\\\\\\_usada":12288,"flash\\\\\\\\\\\\\\\_total":1507328,"heap":210000}`|
 |`GET /atuador`|Estado atual do atuador, sem alterar nada|`{"tela":0,"limiar":75.0,"alerta":false,"calibrado":true,"lat":-25.451569,"lon":-49.252747}`|
 |`GET /atuador?tela=N`|Muda a tela do OLED: `0` status, `1` nível, `2` local, `prox` próxima|idem|
 |`GET /atuador?limiar=N`|Limiar de alerta em dB (20 a 120)|idem|
 |`GET /atuador?zerar=1`|Zera o pico|idem|
 |`GET /atuador?calibrar=N`|Calibra com o valor de referência em dB (30 a 130)|idem|
-|`GET /atuador?lat=X\\\&lon=Y`|Define a localização do sensor|idem|
+|`GET /atuador?lat=X\\\\\\\\\\\\\\\&lon=Y`|Define a localização do sensor|idem|
 |`GET /atuador?limpar=1`|Apaga o histórico e os eventos da flash|idem|
-|`GET /historico`|Últimas linhas do histórico: `epoch,uptime\\\_s,lat,lon,leq\\\_db,max\\\_db`|`{"linhas":\\\["1764470010,330,-25.451569,-49.252747,51.2,60.4"]}`|
-|`GET /eventos`|Últimos eventos de som alto: `epoch,uptime\\\_s,lat,lon,db`|`{"linhas":\\\["1764470022,342,-25.451569,-49.252747,78.1"]}`|
+|`GET /historico`|Últimas linhas do histórico: `epoch,uptime\\\\\\\\\\\\\\\_s,lat,lon,leq\\\\\\\\\\\\\\\_db,max\\\\\\\\\\\\\\\_db`|`{"linhas":\\\\\\\\\\\\\\\["1764470010,330,-25.451569,-49.252747,51.2,60.4"]}`|
+|`GET /eventos`|Últimos eventos de som alto: `epoch,uptime\\\\\\\\\\\\\\\_s,lat,lon,db`|`{"linhas":\\\\\\\\\\\\\\\["1764470022,342,-25.451569,-49.252747,78.1"]}`|
 |`GET /historico.csv`|Histórico completo para download (CSV)|CSV|
-|`GET /hora?t=EPOCH`|Acerta o relógio (usado pela página quando não há NTP)|`{"hora\\\_ok":true}`|
+|`GET /hora?t=EPOCH`|Acerta o relógio (usado pela página quando não há NTP)|`{"hora\\\\\\\\\\\\\\\_ok":true}`|
 
 Rotas inexistentes respondem `404` com `{"erro":"rota inexistente"}`. Parâmetros fora da faixa são ignorados.
 
 ### Testando com cURL
 
 ```bash
-./tools/testar\\\_api.sh 172.20.10.5
+./tools/testar\\\\\\\\\\\\\\\_api.sh 172.20.10.5
 # ou, rota a rota:
 curl http://172.20.10.5/sensor
 curl "http://172.20.10.5/atuador?tela=1"
@@ -113,11 +113,11 @@ curl "http://172.20.10.5/atuador?limiar=70"
 
 ### 2\. Configurar a rede
 
-Abra `src/esp32/esp32\\\_server/esp32\\\_server.ino` e troque, no topo:
+Abra `src/esp32/esp32\\\\\\\\\\\\\\\_server/esp32\\\\\\\\\\\\\\\_server.ino` e troque, no topo:
 
 ```cpp
-const char\\\* WIFI\\\_SSID = "SEU\\\_HOTSPOT";   // nome do hotspot do celular
-const char\\\* WIFI\\\_PASS = "SUA\\\_SENHA";     // senha do hotspot
+const char\\\\\\\\\\\\\\\* WIFI\\\\\\\\\\\\\\\_SSID = "SEU\\\\\\\\\\\\\\\_HOTSPOT";   // nome do hotspot do celular
+const char\\\\\\\\\\\\\\\* WIFI\\\\\\\\\\\\\\\_PASS = "SUA\\\\\\\\\\\\\\\_SENHA";     // senha do hotspot
 ```
 
 * O ESP32 só usa **Wi-Fi de 2,4 GHz**. No iPhone, ative **Maximizar Compatibilidade** em Acesso Pessoal.
@@ -135,7 +135,7 @@ const char\\\* WIFI\\\_PASS = "SUA\\\_SENHA";     // senha do hotspot
 As páginas do cliente (`src/client`) ficam embutidas no firmware. Depois de editar `index.html`, `app.js` ou `localizacao.html`, regenere o `pagina.h` e grave de novo:
 
 ```bash
-python3 tools/gerar\\\_pagina.py
+python3 tools/gerar\\\\\\\\\\\\\\\_pagina.py
 ```
 
 ## Estrutura do repositório
@@ -148,21 +148,21 @@ python3 tools/gerar\\\_pagina.py
 │   └── esquematico.png      # montagem na protoboard
 ├── src/
 │   ├── esp32/
-│   │   └── esp32\\\_server/
-│   │       ├── esp32\\\_server.ino   # firmware (servidor HTTP)
+│   │   └── esp32\\\\\\\\\\\\\\\_server/
+│   │       ├── esp32\\\\\\\\\\\\\\\_server.ino   # firmware (servidor HTTP)
 │   │       └── pagina.h           # páginas embutidas (gerado)
 │   └── client/
 │       ├── index.html             # painel
 │       ├── app.js                 # lógica do painel
 │       └── localizacao.html       # página "Definir localização"
 ├── tools/
-│   ├── gerar\\\_pagina.py            # gera o pagina.h
-│   └── testar\\\_api.sh              # testa as rotas com cURL
+│   ├── gerar\\\\\\\\\\\\\\\_pagina.py            # gera o pagina.h
+│   └── testar\\\\\\\\\\\\\\\_api.sh              # testa as rotas com cURL
 ├── README.md
 └── .gitignore
 ```
 
-A pasta do sketch se chama `esp32\\\_server` porque o Arduino IDE exige que ela tenha o mesmo nome do `.ino`.
+A pasta do sketch se chama `esp32\\\\\\\\\\\\\\\_server` porque o Arduino IDE exige que ela tenha o mesmo nome do `.ino`.
 
 ## Tratamento de falhas
 
