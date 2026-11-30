@@ -1,0 +1,20 @@
+# Arduino / compilação
+build/
+*.elf
+*.bin
+*.map
+.pio/
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Credenciais locais (nunca versionar)
+*.env

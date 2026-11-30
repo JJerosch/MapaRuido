@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mapa de Ruído - Curitiba</title>
+<style>
+  :root { --verde:#2e9e44; --amarelo:#e0a800; --laranja:#e07b00; --vermelho:#d62828; --azul:#123a40; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Arial, Helvetica, sans-serif; background:#eef3f2; color:#1e2428; }
+  header { background:var(--azul); color:#fff; padding:10px 14px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; }
+  header h1 { font-size:18px; margin:0; }
+  .pill { padding:4px 10px; border-radius:12px; font-size:13px; font-weight:bold; background:#5c6b73; }
+  .pill.ok { background:var(--verde); } .pill.ruim { background:var(--vermelho); }
+  main { padding:12px; display:grid; gap:12px; grid-template-columns:1fr; max-width:1100px; margin:auto; }
+  @media (min-width:900px){ main { grid-template-columns:1fr 1fr; } .largo { grid-column:1 / -1; } }
+  .card { background:#fff; border-radius:10px; padding:12px; box-shadow:0 1px 3px rgba(0,0,0,.12); }
+  .card h2 { margin:0 0 8px; font-size:15px; color:var(--azul); }
+  .db { font-size:56px; font-weight:bold; line-height:1; }
+  .db small { font-size:20px; font-weight:normal; color:#5c6b73; }
+  .grade { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:8px; font-size:13px; }
+  .grade div b { display:block; font-size:18px; }
+  #mapa { height:320px; border-radius:8px; background:#dfe7e5; display:flex; align-items:center; justify-content:center; text-align:center; padding:10px; color:#5c6b73; }
+  canvas { width:100%; height:140px; display:block; }
+  button { padding:8px 12px; border:0; border-radius:6px; background:var(--azul); color:#fff; font-size:14px; cursor:pointer; margin:2px 4px 2px 0; }
+  button.sec { background:#5c6b73; } button.sel { outline:3px solid var(--amarelo); }
+  input[type=number], input[type=text] { padding:7px; border:1px solid #b8c4c2; border-radius:6px; width:90px; font-size:14px; }
+  label { font-size:13px; display:block; margin-top:8px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid #e1e8e6; }
+  .aviso { font-size:12px; color:#5c6b73; margin-top:6px; }
+  .alerta { background:var(--vermelho); color:#fff; padding:6px 10px; border-radius:6px; font-weight:bold; display:none; margin-bottom:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mapa de Ruído de Curitiba</h1>
+  <div>
+    <span id="pillEsp" class="pill">ESP32: aguardando</span>
+    <span id="pillWifi" class="pill">Wi-Fi: -</span>
+  </div>
+</header>
+<main>
+  <section class="card">
+    <h2>Nível de som</h2>
+    <div id="alerta" class="alerta">ALERTA: som acima do limiar</div>
+    <div class="db"><span id="db">--</span> <small>dB</small></div>
+    <div class="grade">
+      <div>Leq (1 s)<b id="leq">--</b></div>
+      <div>Pico<b id="pico">--</b></div>
+      <div>Limiar<b id="limiarTxt">--</b></div>
+    </div>
+    <div class="aviso" id="avisoCal">Valores relativos (sem calibração).</div>
+    <canvas id="grafico" width="600" height="140"></canvas>
+  </section>
+
+  <section class="card">
+    <h2>Estado do sistema</h2>
+    <table>
+      <tr><td>Wi-Fi do ESP32</td><td id="sWifi">-</td></tr>
+      <tr><td>Endereço (IP)</td><td id="sIp">-</td></tr>
+      <tr><td>Sinal</td><td id="sRssi">-</td></tr>
+      <tr><td>Localização</td><td id="sLoc">-</td></tr>
+      <tr><td>Hora do ESP32</td><td id="sHora">-</td></tr>
+      <tr><td>Atuador (tela do OLED)</td><td id="sTela">-</td></tr>
+      <tr><td>Flash usada</td><td id="sFlash">-</td></tr>
+      <tr><td>Eventos gravados</td><td id="sEventos">-</td></tr>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Comandos para o atuador (OLED)</h2>
+    <div>
+      <button id="t0" onclick="cmd('tela=0')">Tela: status</button>
+      <button id="t1" onclick="cmd('tela=1')">Tela: nível</button>
+      <button id="t2" onclick="cmd('tela=2')">Tela: local</button>
+      <button class="sec" onclick="cmd('tela=prox')">Próxima</button>
+    </div>
+    <label>Limiar de alerta (dB):
+      <input type="number" id="inLimiar" min="20" max="120" step="1" value="75">
+      <button onclick="cmd('limiar='+$('inLimiar').value)">Aplicar</button>
+    </label>
+    <div style="margin-top:8px">
+      <button class="sec" onclick="cmd('zerar=1')">Zerar pico</button>
+    </div>
+    <label>Calibrar (dB lido no aparelho de referência agora):
+      <input type="number" id="inCal" min="30" max="130" step="1" value="60">
+      <button onclick="cmd('calibrar='+$('inCal').value)">Calibrar</button>
+    </label>
+    <label>Localização do sensor:<br>
+      <input type="text" id="inLat" placeholder="latitude" style="width:120px">
+      <input type="text" id="inLon" placeholder="longitude" style="width:120px">
+      <button onclick="cmd('lat='+$('inLat').value+'&lon='+$('inLon').value)">Salvar</button>
+      <button class="sec" type="button" onclick="location.href='local'">Escolher no mapa</button>
+    </label>
+    <div class="aviso">Cada botão envia um comando HTTP ao ESP32 e o OLED reage na hora.</div>
+  </section>
+
+  <section class="card">
+    <h2>Eventos de som alto</h2>
+    <table>
+      <thead><tr><th>Quando</th><th>dB</th><th>Local</th></tr></thead>
+      <tbody id="listaEventos"><tr><td colspan="3">Nenhum evento ainda.</td></tr></tbody>
+    </table>
+    <div style="margin-top:8px">
+      <a href="/historico.csv"><button class="sec">Baixar histórico (CSV)</button></a>
+      <button class="sec" onclick="limpar()">Limpar dados</button>
+    </div>
+  </section>
+
+  <section class="card largo">
+    <h2>Mapa</h2>
+    <div id="mapa">Carregando mapa...</div>
+    <div class="aviso">Pontos do histórico: quanto mais antigo, mais transparente. Verde = baixo, vermelho = alto. O fundo do mapa precisa de internet no celular.</div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

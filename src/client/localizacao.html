@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Definir localização - Mapa de Ruído</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Arial, Helvetica, sans-serif; background: #eef2f1; color: #1E2428; }
+  header { background: #123A40; color: #fff; padding: 12px 16px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; flex: 1; }
+  header a { color: #fff; text-decoration: none; background: #2f6670; padding: 6px 12px; border-radius: 6px; font-size: 14px; }
+  .info { padding: 10px 16px; font-size: 14px; background: #fff; border-bottom: 1px solid #d5dcdb; }
+  #aviso { padding: 8px 16px; font-size: 14px; display: none; }
+  #aviso.ok { display: block; background: #dff3e3; color: #1c5a2b; }
+  #aviso.erro { display: block; background: #fbe0e0; color: #8a1c1c; }
+  #mapa { height: calc(100vh - 150px); min-height: 360px; background: #dde5e3; display: flex; align-items: center; justify-content: center; color: #5C6B73; }
+  #fundo { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; align-items: center; justify-content: center; z-index: 2000; }
+  #fundo.aberto { display: flex; }
+  .caixa { background: #fff; border-radius: 10px; padding: 20px; width: min(92vw, 380px); box-shadow: 0 8px 30px rgba(0,0,0,.3); }
+  .caixa h2 { margin: 0 0 8px; font-size: 18px; }
+  .caixa p { margin: 6px 0; font-size: 14px; }
+  .coord { font-family: monospace; background: #eef2f1; padding: 6px 8px; border-radius: 6px; display: inline-block; }
+  .botoes { display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px; }
+  button { border: 0; border-radius: 6px; padding: 9px 16px; font-size: 14px; cursor: pointer; }
+  #btnSim { background: #123A40; color: #fff; }
+  #btnNao { background: #cfd8d6; color: #1E2428; }
+  button:disabled { opacity: .6; cursor: default; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Definir localização</h1>
+  <a href="/">&larr; Voltar ao painel</a>
+</header>
+<div class="info">
+  Localização atual: <span id="atual">carregando...</span><br>
+  Toque ou clique em qualquer ponto do mapa para escolher a nova localização.
+</div>
+<div id="aviso"></div>
+<div id="mapa">Carregando mapa...</div>
+
+<div id="fundo">
+  <div class="caixa">
+    <h2>Definir esta localização?</h2>
+    <p>O ESP32 vai passar a registrar as medições neste ponto:</p>
+    <p><span class="coord" id="novaCoord">-</span></p>
+    <div class="botoes">
+      <button id="btnNao" type="button">Cancelar</button>
+      <button id="btnSim" type="button">Sim, definir</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// Esta página é servida pelo próprio ESP32 (rota /local) e usa o comando /atuador?lat=..&lon=..
+const $ = id => document.getElementById(id);
+let mapa = null, marcaAtual = null, marcaNova = null;
+let escolhido = null;                         // {lat, lon} aguardando confirmação
+
+function aviso(texto, tipo) { const a = $('aviso'); a.textContent = texto; a.className = tipo; }
+function fmt(lat, lon) { return lat.toFixed(6) + ', ' + lon.toFixed(6); }
+
+async function api(caminho) {
+  const r = await fetch(caminho, { cache: 'no-store' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+function desenharAtual(e) {
+  $('atual').textContent = fmt(e.lat, e.lon);
+  if (!mapa) return;
+  if (marcaAtual) marcaAtual.setLatLng([e.lat, e.lon]);
+  else marcaAtual = L.circleMarker([e.lat, e.lon], { radius: 9, color: '#fff', weight: 2, fillColor: '#1d4ed8', fillOpacity: 1 })
+                     .bindTooltip('Localização atual').addTo(mapa);
+}
+
+async function carregarAtual(centralizar) {
+  try {
+    const e = await api('/atuador');                 // sem parâmetros: só devolve o estado
+    desenharAtual(e);
+    if (centralizar && mapa) mapa.setView([e.lat, e.lon], 16);
+    return e;
+  } catch (x) {
+    $('atual').textContent = 'ESP32 não respondeu';
+    aviso('Não consegui falar com o ESP32. Confira a conexão.', 'erro');
+  }
+}
+
+function aoClicar(ev) {
+  escolhido = { lat: ev.latlng.lat, lon: ev.latlng.lng };
+  if (marcaNova) marcaNova.setLatLng(ev.latlng);
+  else marcaNova = L.circleMarker(ev.latlng, { radius: 9, color: '#fff', weight: 2, fillColor: '#D62828', fillOpacity: 1 }).addTo(mapa);
+  $('novaCoord').textContent = fmt(escolhido.lat, escolhido.lon);
+  $('fundo').classList.add('aberto');
+}
+
+function fecharAviso() { $('fundo').classList.remove('aberto'); }
+
+async function confirmar() {
+  if (!escolhido) return;
+  $('btnSim').disabled = true;
+  try {
+    const e = await api('/atuador?lat=' + escolhido.lat.toFixed(6) + '&lon=' + escolhido.lon.toFixed(6));
+    fecharAviso();
+    desenharAtual(e);
+    aviso('Localização definida: ' + fmt(e.lat, e.lon), 'ok');
+    if (marcaNova) { mapa.removeLayer(marcaNova); marcaNova = null; }
+  } catch (x) {
+    fecharAviso();
+    aviso('Falha ao enviar para o ESP32. Tente de novo.', 'erro');
+  }
+  $('btnSim').disabled = false;
+}
+
+function cancelar() {
+  fecharAviso();
+  escolhido = null;
+  if (marcaNova) { mapa.removeLayer(marcaNova); marcaNova = null; }
+}
+
+function iniciarMapa() {
+  if (typeof L === 'undefined') {
+    $('mapa').textContent = 'Mapa indisponível: o celular está sem internet. Use os campos de localização no painel.';
+    return;
+  }
+  $('mapa').textContent = '';
+  mapa = L.map('mapa').setView([-25.4284, -49.2733], 13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(mapa);
+  mapa.on('click', aoClicar);
+  carregarAtual(true);
+}
+
+// O Leaflet vem da internet e é carregado sem travar a página.
+function carregarLeaflet() {
+  const css = document.createElement('link');
+  css.rel = 'stylesheet'; css.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+  document.head.appendChild(css);
+  const js = document.createElement('script');
+  js.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+  js.onload = iniciarMapa;
+  js.onerror = iniciarMapa;
+  document.head.appendChild(js);
+  setTimeout(() => { if (!mapa && typeof L === 'undefined') iniciarMapa(); }, 8000);
+}
+
+$('btnSim').addEventListener('click', confirmar);
+$('btnNao').addEventListener('click', cancelar);
+carregarAtual(false);
+carregarLeaflet();
+</script>
+</body>
+</html>
